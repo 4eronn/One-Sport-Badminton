@@ -5749,18 +5749,24 @@ function buildSmartBadmintonRound(roster, courtsCount, pairHistory, playCountMap
   const matches = [];
   const usedPlayerIds = new Set();
 
-  // Priority sorting:
-  // 1. Mandatory Cooldown: players who rested in previous round get top priority over players who just played.
-  // 2. Play count: players with fewer total games come first.
-  // 3. Rest count: players with more total rests come first.
+  // Priority sorting — yang paling sedikit main didahulukan (prioritas utama).
+  // 1. Jumlah main paling sedikit (jumlah_main / playCountMap).
+  // 2. Kuota minPlays: yang belum mencapai kuota didahulukan dari yang sudah.
+  // 3. Pemain yang tidak baru saja main didahulukan (tie-break).
+  // 4. Rest count lebih besar didahulukan.
+  // 5. Tie-break acak stabil.
   const prioritySort = (a, b) => {
-    const justPlayedA = (lastPlayedRoundMap[a.id] === currentRoundNumber - 1) ? 1 : 0;
-    const justPlayedB = (lastPlayedRoundMap[b.id] === currentRoundNumber - 1) ? 1 : 0;
-    if (justPlayedA !== justPlayedB) return justPlayedA - justPlayedB;
-
     const playA = playCountMap[a.id] || 0;
     const playB = playCountMap[b.id] || 0;
     if (playA !== playB) return playA - playB;
+
+    const quotaA = a.jumlah_main < bMinPlays ? 1 : 0;
+    const quotaB = b.jumlah_main < bMinPlays ? 1 : 0;
+    if (quotaA !== quotaB) return quotaB - quotaA;
+
+    const justPlayedA = (lastPlayedRoundMap[a.id] === currentRoundNumber - 1) ? 1 : 0;
+    const justPlayedB = (lastPlayedRoundMap[b.id] === currentRoundNumber - 1) ? 1 : 0;
+    if (justPlayedA !== justPlayedB) return justPlayedA - justPlayedB;
 
     const restDiff = (restCountMap[b.id] || 0) - (restCountMap[a.id] || 0);
     if (restDiff !== 0) return restDiff;
@@ -9433,8 +9439,14 @@ function promoteNextScheduledMatch(cIdx) {
   }
 
   const nextRound = bSchedule[bCurrentRoundIndex + 1];
+  // Pilih pasangan dengan total jumlah_main paling sedikit (prioritas utama),
+  // baru tie-break berdasarkan nomor lapangan.
+  const totalPlays = c => [...(c.teamA || []), ...(c.teamB || [])]
+    .reduce((sum, p) => sum + (p ? (p.jumlah_main || 0) : 0), 0);
   const nextCourt = (nextRound && Array.isArray(nextRound.courts))
-    ? nextRound.courts.find(isPromotable)
+    ? nextRound.courts
+        .filter(isPromotable)
+        .sort((a, b) => totalPlays(a) - totalPlays(b) || (a.courtNumber || 0) - (b.courtNumber || 0))[0] || null
     : null;
 
   let promotedCourt = null;

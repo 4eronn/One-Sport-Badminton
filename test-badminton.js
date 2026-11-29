@@ -2008,6 +2008,24 @@ it('createCourtProposal menghasilkan status menunggu_acc dengan pemain masih bis
   assert.strictEqual(swapRes.newPlayer.id, 'sub');
 });
 
+it('createCourtProposal memprioritaskan 4 pemain dengan jumlah_main paling sedikit', () => {
+  const players = [
+    { id: 1, name: 'Main5', gender: 'L', role: 'Pemula', status: PLAYER_STATUS.MENUNGGU, jumlah_main: 5, waitingSince: 1 },
+    { id: 2, name: 'Main0', gender: 'L', role: 'Pemula', status: PLAYER_STATUS.MENUNGGU, jumlah_main: 0, waitingSince: 2 },
+    { id: 3, name: 'Main2', gender: 'L', role: 'Pemula', status: PLAYER_STATUS.MENUNGGU, jumlah_main: 2, waitingSince: 3 },
+    { id: 4, name: 'Main1', gender: 'L', role: 'Pemula', status: PLAYER_STATUS.MENUNGGU, jumlah_main: 1, waitingSince: 4 },
+    { id: 5, name: 'Main3', gender: 'L', role: 'Pemula', status: PLAYER_STATUS.MENUNGGU, jumlah_main: 3, waitingSince: 5 },
+    { id: 6, name: 'Main4', gender: 'L', role: 'Pemula', status: PLAYER_STATUS.MENUNGGU, jumlah_main: 4, waitingSince: 6 }
+  ];
+
+  const res = createCourtProposal({ courtNumber: 1, courtName: 'Lapangan 1', players, minPlays: 3 });
+  assert.strictEqual(res.court.status, COURT_STATUS.MENUNGGU_ACC);
+
+  const picked = [...res.court.teamA, ...res.court.teamB].map(p => p.id).sort((a, b) => a - b);
+  // 4 terendah: Main0(2), Main1(4), Main2(3), Main3(5) → id 2,4,3,5
+  assert.deepStrictEqual(picked, [2, 3, 4, 5], 'Harus memilih 4 pemain dengan jumlah_main 0,1,2,3');
+});
+
 it('syncActivePlayerStatuses menjaga pemain menunggu_acc tetap editable (tidak di_lapangan)', () => {
   const p1 = { id: 'e1', status: PLAYER_STATUS.MENUNGGU };
   const p2 = { id: 'e2', status: PLAYER_STATUS.MENUNGGU };
