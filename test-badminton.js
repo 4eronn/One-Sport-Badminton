@@ -1940,6 +1940,90 @@ it('findBestCourtReplacementPlayer mengecualikan court yang memiliki nomor lapan
   assert.strictEqual(best.replacement.id, 75);
 });
 
+console.log('\n--- 11. Roster Berubah Tidak Menghapus Hasil & Promosi Otomatis ---');
+
+it('removePlayerIncremental tidak menghapus finishedCourts / skor yang sudah masuk', () => {
+  const p1 = { id: 'r1', name: 'R1', status: PLAYER_STATUS.DI_LAPANGAN, jumlah_main: 1 };
+  const p2 = { id: 'r2', name: 'R2', status: PLAYER_STATUS.DI_LAPANGAN, jumlah_main: 1 };
+  const p3 = { id: 'r3', name: 'R3', status: PLAYER_STATUS.DI_LAPANGAN, jumlah_main: 1 };
+  const p4 = { id: 'r4', name: 'R4', status: PLAYER_STATUS.DI_LAPANGAN, jumlah_main: 1 };
+  const p5 = { id: 'r5', name: 'R5', status: PLAYER_STATUS.MENUNGGU, jumlah_main: 0 };
+  const players = [p1, p2, p3, p4, p5];
+
+  const finishedCourt = {
+    courtNumber: 1,
+    status: COURT_STATUS.FINISHED,
+    scoreA: 21,
+    scoreB: 18,
+    winner: 'A',
+    teamA: [p1, p2],
+    teamB: [p3, p4]
+  };
+  const schedule = [{ roundNumber: 1, courts: [], finishedCourts: [finishedCourt] }];
+
+  // sengaja sertakan court selesai di activeCourts: engine tidak boleh menyentuhnya
+  const res = removePlayerIncremental('r5', players, [finishedCourt], []);
+  assert.strictEqual(res.success, true);
+  assert.strictEqual(p5.is_deleted, true);
+
+  // History / skor tidak berubah sedikit pun
+  assert.strictEqual(finishedCourt.status, COURT_STATUS.FINISHED);
+  assert.strictEqual(finishedCourt.teamA.length, 2);
+  assert.strictEqual(schedule[0].finishedCourts.length, 1);
+  assert.strictEqual(schedule[0].finishedCourts[0].scoreA, 21);
+  assert.strictEqual(schedule[0].finishedCourts[0].scoreB, 18);
+  assert.strictEqual(schedule[0].finishedCourts[0].winner, 'A');
+
+  const standings = calculateStandings(players, schedule);
+  assert.strictEqual(standings.find(s => s.id === 'r1').wins, 1);
+});
+
+it('createCourtProposal menghasilkan status menunggu_acc dengan pemain masih bisa di-swap sebelum ACC', () => {
+  const players = Array.from({ length: 4 }, (_, i) => ({
+    id: `s${i + 1}`,
+    name: `S${i + 1}`,
+    gender: 'L',
+    role: 'Pemula',
+    status: PLAYER_STATUS.MENUNGGU,
+    jumlah_main: 0,
+    waitingSince: i + 1
+  }));
+
+  const res = createCourtProposal({ courtNumber: 1, courtName: 'Lapangan 1', players });
+  assert.strictEqual(res.court.status, COURT_STATUS.MENUNGGU_ACC);
+
+  // Sebelum ACC: semua pemain masih MENUNGGU → masih bisa diganti.
+  players.forEach(p => assert.strictEqual(p.status, PLAYER_STATUS.MENUNGGU));
+
+  const sub = { id: 'sub', name: 'Sub', gender: 'L', role: 'Pemula', status: PLAYER_STATUS.MENUNGGU, jumlah_main: 0 };
+  const swapRes = replaceCourtPlayerAuto({
+    court: res.court,
+    targetPlayerId: 's1',
+    players: [...players, sub],
+    partnerRequests: [],
+    minPlays: 3,
+    setToRest: false
+  });
+  assert.strictEqual(swapRes.success, true);
+  assert.strictEqual(swapRes.newPlayer.id, 'sub');
+});
+
+it('syncActivePlayerStatuses menjaga pemain menunggu_acc tetap editable (tidak di_lapangan)', () => {
+  const p1 = { id: 'e1', status: PLAYER_STATUS.MENUNGGU };
+  const p2 = { id: 'e2', status: PLAYER_STATUS.MENUNGGU };
+  const p3 = { id: 'e3', status: PLAYER_STATUS.MENUNGGU };
+  const p4 = { id: 'e4', status: PLAYER_STATUS.MENUNGGU };
+
+  const court = {
+    status: COURT_STATUS.MENUNGGU_ACC,
+    teamA: [p1, p2],
+    teamB: [p3, p4]
+  };
+
+  BadmintonService.syncActivePlayerStatuses([p1, p2, p3, p4], [court]);
+  [p1, p2, p3, p4].forEach(p => assert.strictEqual(p.status, PLAYER_STATUS.MENUNGGU));
+});
+
 (async () => {
   console.log('\n--- SEC-2. Autentikasi Pesan MQTT & TOFU (MqttAuth) ---');
   await itAsync('Host menandatangani pesan dengan HMAC dan penerima menolak signature palsu/replay', async () => {

@@ -5109,6 +5109,8 @@ function addNewPlayer() {
     } else {
       showToast(`${newP.name} berhasil ditambahkan ke antrian (status: Menunggu)!`, 'success');
     }
+    // Bagan main langsung terbentuk begitu cukup 4 pemain; hasil lama tetap dipertahankan.
+    syncBadmintonScheduleWithRoster();
   } else {
     if (typeof ensureSoccerTeamsInitialized === 'function') ensureSoccerTeamsInitialized(false);
     if (!Array.isArray(sTeams) || sTeams.length === 0) {
@@ -5153,6 +5155,7 @@ function updatePlayerRole(id, newRole) {
     if (p) {
       p.role = newRole;
       upsertPlayerProfile(p);
+      syncBadmintonScheduleWithRoster();
       renderPlayersList();
       renderCourtsView();
       persistAndBroadcast();
@@ -5169,6 +5172,7 @@ function updatePlayerGender(id, newGender) {
     if (p) {
       p.gender = newGender;
       upsertPlayerProfile(p);
+      syncBadmintonScheduleWithRoster();
       renderPlayersList();
       renderCourtsView();
       persistAndBroadcast();
@@ -5192,6 +5196,8 @@ function removePlayer(id) {
     if (res.mode === 'removed') {
       VercelDbSync.deletePlayer(currentRoomId, id);
     }
+    // Susun ulang hanya ronde depan; finishedCourts / skor / history tidak dihapus.
+    syncBadmintonScheduleWithRoster();
     updateSessionLabels();
     renderPlayersList();
     renderCourtsView();
@@ -5209,6 +5215,7 @@ function restorePlayer(id) {
     p.is_deleted = false;
     p.leave_after_match = false;
     p.cooldown_remaining = 0;
+    syncBadmintonScheduleWithRoster();
     renderPlayersList();
     renderCourtsView();
     persistAndBroadcast();
@@ -5642,30 +5649,38 @@ function pickCompatibleFourPlayers(availablePlayers, requests = bPartnerRequests
   return picked || (availablePlayers ? availablePlayers.slice(0, 4) : []);
 }
 
+function getActiveBadmintonPlayers() {
+  return (Array.isArray(bPlayers) ? bPlayers : []).filter(p =>
+    p && !p.is_deleted && p.status !== BadmintonService.PLAYER_STATUS.TIDAK_AKTIF
+  );
+}
+
 /**
- * @deprecated [LEGACY] Jalur penjadwalan aktif utama adalah alur ACC Host (proposeNextCourtMatch / createCourtProposal).
+ * @deprecated [LEGACY] Dipertahankan untuk kompatibilitas; jalur aktif memakai
+ * syncBadmintonScheduleWithRoster() agar hasil pertandingan tidak hilang.
  */
 function generateInitialBadminton() {
-  if (bPlayers.length < 4) {
+  const activePlayers = getActiveBadmintonPlayers();
+  if (activePlayers.length < 4) {
     bSchedule = [];
     return;
   }
-  const maxPossibleCourts = Math.max(1, Math.floor(bPlayers.length / 4));
+  const maxPossibleCourts = Math.max(1, Math.floor(activePlayers.length / 4));
   const effectiveCourts = Math.min(bNumCourts, maxPossibleCourts);
-  const minRequiredRounds = Math.max(plannedRounds, Math.ceil((bPlayers.length * bMinPlays) / (effectiveCourts * 4)));
+  const minRequiredRounds = Math.max(plannedRounds, Math.ceil((activePlayers.length * bMinPlays) / (effectiveCourts * 4)));
   plannedRounds = minRequiredRounds;
   bSchedule = [];
   const pairHistory = {};
   const playCountMap = {};
   const restCountMap = {};
   const lastPlayedRoundMap = {};
-  bPlayers.forEach(p => { playCountMap[p.id] = 0; restCountMap[p.id] = 0; lastPlayedRoundMap[p.id] = 0; });
+  activePlayers.forEach(p => { playCountMap[p.id] = 0; restCountMap[p.id] = 0; lastPlayedRoundMap[p.id] = 0; });
 
   for (let r = 0; r < plannedRounds; r++) {
     const roundNumber = r + 1;
     // Game 1 (r === 0) langsung dipasangkan sesuai request rekan tim; sisanya rondenya diacak
     const roundRequests = (r === 0) ? bPartnerRequests : [];
-    const roundData = buildSmartBadmintonRound(bPlayers, effectiveCourts, pairHistory, playCountMap, restCountMap, roundNumber, lastPlayedRoundMap, roundRequests);
+    const roundData = buildSmartBadmintonRound(activePlayers, effectiveCourts, pairHistory, playCountMap, restCountMap, roundNumber, lastPlayedRoundMap, roundRequests);
     if (roundData && roundData.courts.length > 0) {
       roundData.resting.forEach(p => restCountMap[p.id] = (restCountMap[p.id] || 0) + 1);
       roundData.courts.forEach(c => {
@@ -5699,6 +5714,28 @@ function generateInitialBadminton() {
     }
   }
   bCurrentRoundIndex = 0;
+}
+
+/**
+ * Menjaga bagan pertandingan tetap tersedia setelah perubahan roster,
+ * TANPA mereset hasil pertandingan yang sudah selesai.
+ *
+ * - Belum ada jadwal   : buat jadwal awal (langsung ada bagan saat pemain diinput).
+ * - Sudah ada jadwal   : ronde berjalan + finishedCourts dipertahankan,
+ *                        hanya ronde setelahnya yang disusun ulang.
+ */
+function syncBadmintonScheduleWithRoster() {
+  if (currentSport !== 'badminton') return false;
+  const activePlayers = getActiveBadmintonPlayers();
+  if (activePlayers.length < 4) return false;
+
+  if (!Array.isArray(bSchedule) || bSchedule.length === 0) {
+    generateInitialBadminton();
+  } else {
+    regenerateUpcomingRoundsFrom(bCurrentRoundIndex + 1);
+  }
+  ensureBadmintonCourtsInitialized();
+  return true;
 }
 
 /**
@@ -7078,8 +7115,17 @@ function renderSoccerTeamRoster(container) {
 function smartRebalanceUpcoming(showToast = true) {
   if (!checkEditPermission()) return;
   if (currentSport === 'badminton') {
-    generateInitialBadminton();
-    if (showToast) alert('Jadwal pertandingan Badminton berhasil disusun ulang.');
+    const hasFinishedMatch = bSchedule.some(r => r && (
+      (r.finishedCourts && r.finishedCourts.length > 0) ||
+      (r.courts || []).some(c => c && (c.status === BadmintonService.COURT_STATUS.FINISHED || c.status === 'finished'))
+    ));
+    if (hasFinishedMatch && bSchedule.length > 0) {
+      // Hasil yang sudah masuk tidak boleh hilang: hanya ronde depan yang disusun ulang.
+      syncBadmintonScheduleWithRoster();
+    } else {
+      generateInitialBadminton();
+    }
+    if (showToast) alert('Jadwal pertandingan Badminton berhasil disusun ulang. Hasil yang sudah selesai tetap tersimpan.');
   } else {
     generateSoccerTeams();
     if (showToast) alert('Tim & jadwal match Mini Soccer berhasil diacak ulang.');
@@ -7093,20 +7139,26 @@ function smartRebalanceUpcoming(showToast = true) {
  * @deprecated [LEGACY]
  */
 function regenerateUpcomingRoundsFrom(fromRoundIdx) {
-  if (bPlayers.length < 4) return;
-  const maxPossibleCourts = Math.max(1, Math.floor(bPlayers.length / 4));
+  const activePlayers = getActiveBadmintonPlayers();
+  if (activePlayers.length < 4) return;
+  const maxPossibleCourts = Math.max(1, Math.floor(activePlayers.length / 4));
   const effectiveCourts = Math.min(bNumCourts, maxPossibleCourts);
   
   const playCountMap = {};
   const restCountMap = {};
   const lastPlayedRoundMap = {};
   const pairHistory = {};
-  bPlayers.forEach(p => { playCountMap[p.id] = 0; restCountMap[p.id] = 0; lastPlayedRoundMap[p.id] = 0; });
+  activePlayers.forEach(p => { playCountMap[p.id] = 0; restCountMap[p.id] = 0; lastPlayedRoundMap[p.id] = 0; });
   
   for (let r = 0; r < fromRoundIdx; r++) {
     if (bSchedule[r]) {
       (bSchedule[r].resting || []).forEach(p => restCountMap[p.id] = (restCountMap[p.id] || 0) + 1);
+      // Hindari double count jika court selesai masih tersisa di `courts`
+      // sekaligus sudah diarsipkan di `finishedCourts`.
+      const seenCourts = new Set();
       [...(bSchedule[r].courts || []), ...(bSchedule[r].finishedCourts || [])].forEach(c => {
+        if (!c || seenCourts.has(c)) return;
+        seenCourts.add(c);
         (c.teamA || []).forEach(p => {
           if (p) {
             playCountMap[p.id] = (playCountMap[p.id] || 0) + 1;
@@ -7132,12 +7184,12 @@ function regenerateUpcomingRoundsFrom(fromRoundIdx) {
   }
 
   const keptRounds = bSchedule.slice(0, fromRoundIdx);
-  const neededRounds = Math.max(plannedRounds, fromRoundIdx + 3, Math.ceil((bPlayers.length * bMinPlays) / (effectiveCourts * 4)));
+  const neededRounds = Math.max(plannedRounds, fromRoundIdx + 3, Math.ceil((activePlayers.length * bMinPlays) / (effectiveCourts * 4)));
   plannedRounds = neededRounds;
 
   for (let r = fromRoundIdx; r < neededRounds; r++) {
     const roundNumber = r + 1;
-    const roundData = buildSmartBadmintonRound(bPlayers, effectiveCourts, pairHistory, playCountMap, restCountMap, roundNumber, lastPlayedRoundMap);
+    const roundData = buildSmartBadmintonRound(activePlayers, effectiveCourts, pairHistory, playCountMap, restCountMap, roundNumber, lastPlayedRoundMap);
     if (roundData && roundData.courts.length > 0) {
       roundData.resting.forEach(p => restCountMap[p.id] = (restCountMap[p.id] || 0) + 1);
       roundData.courts.forEach(c => {
@@ -7162,11 +7214,23 @@ function regenerateUpcomingRoundsFrom(fromRoundIdx) {
           pairHistory[k2] = (pairHistory[k2] || 0) + 1;
         }
       });
+      // Pertahankan penanda court yang sudah dipromosikan ke lapangan,
+      // agar tidak muncul lagi di panel "Jadwal Berikutnya" setelah regenerasi.
+      const prevRound = bSchedule[r];
+      const consumedNumbers = (prevRound && Array.isArray(prevRound.consumedCourtNumbers))
+        ? prevRound.consumedCourtNumbers
+        : [];
+      if (consumedNumbers.length > 0) {
+        roundData.courts.forEach(c => {
+          if (c && consumedNumbers.includes(c.courtNumber)) c.consumed = true;
+        });
+      }
       keptRounds.push({
         roundNumber: roundNumber,
         status: r === bCurrentRoundIndex ? 'ongoing' : 'pending',
         courts: roundData.courts,
-        resting: roundData.resting
+        resting: roundData.resting,
+        consumedCourtNumbers: [...consumedNumbers]
       });
     }
   }
@@ -7204,7 +7268,9 @@ function addNewCourt() {
         });
         regenerateUpcomingRoundsFrom(bCurrentRoundIndex + 1);
       } else {
-        regenerateUpcomingRoundsFrom(bCurrentRoundIndex);
+        // Jangan pernah regenerate dari ronde berjalan: itu akan membuang
+        // finishedCourts / skor yang sudah masuk di lapangan ini.
+        regenerateUpcomingRoundsFrom(bCurrentRoundIndex + 1);
       }
     }
     renderCourtsView();
@@ -7242,8 +7308,12 @@ function shuffleCourtTeams(cIdx) {
   const round = bSchedule[bCurrentRoundIndex];
   if (!round || !round.courts || !round.courts[cIdx]) return;
   const court = round.courts[cIdx];
-  if (court.status === 'finished') {
+  if (court.status === 'finished' || court.status === BadmintonService.COURT_STATUS.FINISHED) {
     showToast('Pertandingan sudah selesai, tim tidak dapat diacak ulang.', 'error');
+    return;
+  }
+  if (court.status === 'sedang_main' || court.status === 'ongoing' || court.status === BadmintonService.COURT_STATUS.SEDANG_MAIN) {
+    showToast('Pertandingan sudah di-ACC. Tim hanya bisa diacak sebelum ACC.', 'error');
     return;
   }
   const players = [...court.teamA, ...court.teamB].filter(Boolean);
@@ -7266,6 +7336,14 @@ function removeCourt(cIdx) {
   if (!round || !round.courts || !round.courts[cIdx]) return;
   const court = round.courts[cIdx];
   const name = court.courtName || `Lapangan ${cIdx + 1}`;
+  if (court.status === 'sedang_main' || court.status === 'ongoing' || court.status === BadmintonService.COURT_STATUS.SEDANG_MAIN) {
+    showToast('Lapangan sedang bertanding (sudah di-ACC) dan tidak bisa dihapus.', 'warning');
+    return;
+  }
+  if (court.status === 'finished' || court.status === BadmintonService.COURT_STATUS.FINISHED) {
+    showToast('Pertandingan sudah selesai. Gunakan tombol "Bebaskan Lapangan" untuk mengosongkannya.', 'warning');
+    return;
+  }
   if (!confirm(`Hapus ${name}? Pemain di lapangan ini akan dikembalikan ke bangku istirahat.`)) return;
 
   const players = [...court.teamA, ...court.teamB].filter(Boolean);
@@ -7331,6 +7409,14 @@ function openCustomCourtModal(targetCourtIdx = null) {
 
   if (targetCourtIdx !== null && round && round.courts && round.courts[targetCourtIdx]) {
     const court = round.courts[targetCourtIdx];
+    if (court.status === 'sedang_main' || court.status === 'ongoing' || court.status === BadmintonService.COURT_STATUS.SEDANG_MAIN) {
+      showToast('Pertandingan sudah di-ACC. Pemain hanya bisa diubah sebelum ACC.', 'warning');
+      return;
+    }
+    if (court.status === 'finished' || court.status === BadmintonService.COURT_STATUS.FINISHED) {
+      showToast('Pertandingan sudah selesai, pemain tidak dapat diubah.', 'warning');
+      return;
+    }
     customCourtState.selectedPlayerIds = [...court.teamA, ...court.teamB].filter(Boolean).map(p => String(p.id));
     customCourtState.teamA = [...court.teamA];
     customCourtState.teamB = [...court.teamB];
@@ -7590,6 +7676,14 @@ function saveCustomCourt() {
   if (customCourtState.targetCourtIdx !== null && round.courts[customCourtState.targetCourtIdx]) {
     // Mode EDIT lapangan yang sudah ada
     const court = round.courts[customCourtState.targetCourtIdx];
+    if (court.status === 'sedang_main' || court.status === 'ongoing' || court.status === BadmintonService.COURT_STATUS.SEDANG_MAIN) {
+      showToast('Pertandingan sudah di-ACC. Pemain hanya bisa diubah sebelum ACC.', 'warning');
+      return;
+    }
+    if (court.status === 'finished' || court.status === BadmintonService.COURT_STATUS.FINISHED) {
+      showToast('Pertandingan sudah selesai, pemain tidak dapat diubah.', 'warning');
+      return;
+    }
     const oldPlayers = [...(court.teamA || []), ...(court.teamB || [])].filter(Boolean);
 
     // Pemain lama yang tidak terpilih kembali ke status MENUNGGU dan batalkan request rekan
@@ -7626,6 +7720,18 @@ function saveCustomCourt() {
     showToast(`Lapangan ${court.courtName} berhasil diperbarui!`, 'success');
   } else {
     // Mode TAMBAH LAPANGAN PILIHAN BARU
+    // Pemain yang sudah di-ACC dan sedang main tidak boleh ditarik ke lapangan lain.
+    const isLive = c => c && (c.status === 'sedang_main' || c.status === 'ongoing' || c.status === BadmintonService.COURT_STATUS.SEDANG_MAIN);
+    const busyId = customCourtState.selectedPlayerIds.find(id =>
+      round.courts.some(c => isLive(c) &&
+        [...(c.teamA || []), ...(c.teamB || [])].some(p => p && String(p.id) === String(id))
+      )
+    );
+    if (busyId) {
+      showToast('Sebagian pemain sedang bertanding di lapangan lain (sudah di-ACC). Pemain hanya bisa diubah sebelum ACC.', 'warning');
+      return;
+    }
+
     const newCourtIdx = round.courts.length + 1;
     const newCourt = {
       courtNumber: newCourtIdx,
@@ -7642,7 +7748,7 @@ function saveCustomCourt() {
 
     // Jika ada pemain yang sebelumnya di lapangan lain pada round ini, bersihkan dari lapangan lain
     round.courts.forEach(otherC => {
-      if (!otherC) return;
+      if (!otherC || isLive(otherC)) return;
       ['teamA', 'teamB'].forEach(tKey => {
         if (otherC[tKey]) {
           otherC[tKey] = otherC[tKey].filter(p => p && !selectedIds.has(String(p.id)));
@@ -7788,8 +7894,19 @@ function renderCourtsView() {
     const currentRound = ensureBadmintonCourtsInitialized();
     const nextRound = bSchedule[bCurrentRoundIndex + 1];
 
-    if (nextRound && nextRound.courts && nextRound.courts.length > 0) {
-      nextMatchContainer.innerHTML = nextRound.courts.map((court, cIdx) => `
+    const consumedNumbers = (nextRound && Array.isArray(nextRound.consumedCourtNumbers))
+      ? nextRound.consumedCourtNumbers
+      : [];
+    const upcomingCourts = (nextRound && Array.isArray(nextRound.courts))
+      ? nextRound.courts
+          .map((court, idx) => ({ court, idx }))
+          .filter(item => item.court && !item.court.consumed &&
+            !consumedNumbers.includes(item.court.courtNumber) &&
+            (item.court.teamA || []).length > 0 && (item.court.teamB || []).length > 0)
+      : [];
+
+    if (upcomingCourts.length > 0) {
+      nextMatchContainer.innerHTML = upcomingCourts.map(({ court, idx: cIdx }) => `
         <div class="match-court-block">
           <div style="display:flex; justify-content:space-between; margin-bottom:8px; font-size:0.8rem; font-weight:800; color:var(--brand-navy-dark);">
             <span>${escapeHtml(court.courtName || ('Lapangan ' + (cIdx + 1)))} (Ronde ${nextRound.roundNumber})</span>
@@ -7810,7 +7927,7 @@ function renderCourtsView() {
       `).join('');
     } else {
       nextMatchContainer.innerHTML = isHost
-        ? `<div style="text-align:center; color:var(--text-muted); font-size:0.78rem; padding:8px;">Bagan rotasi lapangan berjalan dinamis per match dengan ACC Host.</div>`
+        ? `<div style="text-align:center; color:var(--text-muted); font-size:0.78rem; padding:8px;">${nextRound ? 'Semua jadwal ronde berikutnya sudah masuk lapangan.' : 'Bagan rotasi lapangan berjalan dinamis per match dengan ACC Host.'}</div>`
         : `<div style="text-align:center; color:var(--text-muted); font-size:0.78rem; padding:8px;">Jadwal berikutnya akan tampil saat pertandingan sedang disiapkan.</div>`;
     }
 
@@ -7876,7 +7993,7 @@ function renderCourtsView() {
             </div>
             <div style="text-align:center; padding:18px 12px;">
               <div style="font-weight:800; font-size:0.86rem; color:var(--brand-navy-dark); margin-bottom:2px;">Lapangan Siap Digunakan</div>
-              <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:12px;">Tidak ada auto-masuk. Usulkan pemain dari antrian atau pilih secara manual.</div>
+              <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:12px;">Belum ada jadwal yang siap masuk otomatis. Usulkan pemain dari antrian atau pilih secara manual.</div>
               <div style="display:flex; justify-content:center; gap:8px; flex-wrap:wrap;">
                 <button class="btn-os-cyan" style="font-size:0.78rem; padding:7px 14px; width:auto;" onclick="proposeNextCourtMatch(${cIdx})">
                   + Usulkan Jadwal (Smart Match)
@@ -8044,15 +8161,19 @@ function renderCourtsView() {
             <div class="match-versus-grid">
               <div class="team-column">
                 <div class="team-label-top" style="color:var(--brand-navy-dark); font-weight:800;">Tim A</div>
-                ${renderPlayerPillButton(court.teamA[0], bCurrentRoundIndex, cIdx, 'A', 0)}
-                ${renderPlayerPillButton(court.teamA[1], bCurrentRoundIndex, cIdx, 'A', 1)}
+                ${renderPlayerPillButton(court.teamA[0], bCurrentRoundIndex, cIdx, 'A', 0, true)}
+                ${renderPlayerPillButton(court.teamA[1], bCurrentRoundIndex, cIdx, 'A', 1, true)}
               </div>
-              <div class="vs-badge">vs</div>
+              <div class="vs-badge" style="background:#2563EB; color:#FFF; font-weight:900;">LIVE</div>
               <div class="team-column">
                 <div class="team-label-top" style="color:var(--brand-navy-dark); font-weight:800;">Tim B</div>
-                ${renderPlayerPillButton(court.teamB[0], bCurrentRoundIndex, cIdx, 'B', 0)}
-                ${renderPlayerPillButton(court.teamB[1], bCurrentRoundIndex, cIdx, 'B', 1)}
+                ${renderPlayerPillButton(court.teamB[0], bCurrentRoundIndex, cIdx, 'B', 0, true)}
+                ${renderPlayerPillButton(court.teamB[1], bCurrentRoundIndex, cIdx, 'B', 1, true)}
               </div>
+            </div>
+
+            <div style="text-align:center; padding:4px 4px 0; font-size:0.72rem; color:var(--text-muted);">
+              Susunan pemain terkunci setelah ACC.
             </div>
 
             <div class="court-control-bar">
@@ -8060,12 +8181,6 @@ function renderCourtsView() {
                 Input Skor & Selesai Match
               </button>
               <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                <button class="btn-court-quick-action" onclick="openCustomCourtModal(${cIdx})" title="Tukar Pemain Lapangan Ini">
-                  Ganti Pemain
-                </button>
-                <button class="btn-court-quick-action" onclick="shuffleCourtTeams(${cIdx})" title="Acak Tim">
-                  Acak Tim
-                </button>
                 <button class="btn-court-quick-action" onclick="cancelOngoingCourt(${cIdx})" title="Batalkan Match & Kosongkan Lapangan Ini" style="color:#DC2626; border-color:#FECACA; background:#FFF1F2;">
                   Batalkan Match
                 </button>
@@ -9276,6 +9391,102 @@ function cancelOngoingCourt(cIdx) {
   showToast(`Match di ${cName} dibatalkan. Lapangan kembali kosong.`, 'info');
 }
 
+/**
+ * Setelah match selesai, bagan berikutnya otomatis naik ke slot lapangan.
+ * Statusnya sengaja MENUNGGU_ACC: pemain masih bisa ditukar/diubah Host
+ * sampai tombol ACC ditekan. Hasil pertandingan sebelumnya tidak disentuh.
+ */
+function promoteNextScheduledMatch(cIdx) {
+  if (currentSport !== 'badminton') return false;
+  const round = ensureBadmintonCourtsInitialized();
+  if (!round || !round.courts[cIdx]) return false;
+
+  const activePlayers = getActiveBadmintonPlayers();
+  if (activePlayers.length < 4) return false;
+
+  // Pemain yang sedang di-ACC / main di lapangan lain tidak boleh di-promosikan
+  // (nanti ACC akan ditolak karena busyPlayer).
+  const busyIds = new Set();
+  (round.courts || []).forEach(c => {
+    if (!c || c.status === 'finished' || c.status === BadmintonService.COURT_STATUS.FINISHED) return;
+    const isLive = c.status === 'sedang_main' || c.status === 'ongoing' || c.status === BadmintonService.COURT_STATUS.SEDANG_MAIN;
+    [...(c.teamA || []), ...(c.teamB || [])].forEach(p => {
+      if (p && (isLive || p.status === BadmintonService.PLAYER_STATUS.DI_LAPANGAN)) busyIds.add(String(p.id));
+    });
+  });
+
+  const isPromotable = c => {
+    if (!c || c.consumed) return false;
+    const teamA = c.teamA || [];
+    const teamB = c.teamB || [];
+    if (teamA.length === 0 || teamB.length === 0) return false;
+    return ![...teamA, ...teamB].some(p => p && busyIds.has(String(p.id)));
+  };
+
+  const hasPendingNextMatch = () => {
+    const r = bSchedule[bCurrentRoundIndex + 1];
+    return !!(r && Array.isArray(r.courts) && r.courts.some(isPromotable));
+  };
+
+  if (!hasPendingNextMatch()) {
+    regenerateUpcomingRoundsFrom(bCurrentRoundIndex + 1);
+  }
+
+  const nextRound = bSchedule[bCurrentRoundIndex + 1];
+  const nextCourt = (nextRound && Array.isArray(nextRound.courts))
+    ? nextRound.courts.find(isPromotable)
+    : null;
+
+  let promotedCourt = null;
+  if (nextCourt) {
+    // Tandai sudah dipakai agar tidak tampil dobel di panel "Jadwal Berikutnya".
+    // Simpan juga nomor court di ronde tersebut: flag ini harus bertahan jika
+    // ronde depan ikut di-regenerate akibat perubahan roster.
+    if (!nextRound.consumedCourtNumbers) nextRound.consumedCourtNumbers = [];
+    nextRound.consumedCourtNumbers.push(nextCourt.courtNumber);
+    nextCourt.consumed = true;
+    nextCourt.status = BadmintonService.COURT_STATUS.KOSONG;
+    promotedCourt = {
+      courtNumber: cIdx + 1,
+      courtName: `Lapangan ${cIdx + 1}`,
+      status: BadmintonService.COURT_STATUS.MENUNGGU_ACC,
+      category: nextCourt.category || 'TERBUKA',
+      categoryLabel: nextCourt.categoryLabel || 'Terbuka / Campuran',
+      teamA: [...(nextCourt.teamA || [])],
+      teamB: [...(nextCourt.teamB || [])],
+      scoreA: null,
+      scoreB: null,
+      winner: null,
+      shuttlecocks: { baru: 0, bekas_layak: 0, bekas_dihasilkan: 0 },
+      promotedFromRound: nextRound.roundNumber || (bCurrentRoundIndex + 2),
+      promotedFromCourt: nextCourt.courtNumber || null,
+      autoPromoted: true
+    };
+  } else {
+    // Fallback bila ronde depan sudah habis: usulan baru dari antrian.
+    const res = BadmintonService.createCourtProposal({
+      courtNumber: cIdx + 1,
+      courtName: `Lapangan ${cIdx + 1}`,
+      players: activePlayers,
+      partnerHistory: bPartnerHistory,
+      opponentHistory: bOpponentHistory,
+      partnerRequests: bPartnerRequests,
+      minPlays: bMinPlays
+    });
+    if (!res.court || res.court.status === BadmintonService.COURT_STATUS.KOSONG) return false;
+    promotedCourt = { ...res.court, autoPromoted: true };
+  }
+
+  round.courts[cIdx] = promotedCourt;
+  if (typeof syncRoundResting === 'function') syncRoundResting(round);
+  BadmintonService.syncActivePlayerStatuses(bPlayers, round.courts);
+  BadmintonService.logHostAction(bAuditLog, 'AUTO_PROMOTE_MATCH', {
+    courtNumber: cIdx + 1,
+    fromRound: promotedCourt.promotedFromRound || null
+  });
+  return true;
+}
+
 function freeFinishedCourt(cIdx) {
   if (!checkEditPermission()) return;
   const round = ensureBadmintonCourtsInitialized();
@@ -9288,27 +9499,32 @@ function freeFinishedCourt(cIdx) {
     round.finishedCourts.push({ ...court });
   }
 
-  // Kosongkan slot lapangan agar siap match baru
-  round.courts[cIdx] = {
-    courtNumber: cIdx + 1,
-    courtName: court.courtName || `Lapangan ${cIdx + 1}`,
-    status: BadmintonService.COURT_STATUS.KOSONG,
-    category: 'TERBUKA',
-    categoryLabel: 'Belum Ada Pemain',
-    teamA: [],
-    teamB: [],
-    scoreA: null,
-    scoreB: null,
-    winner: null,
-    shuttlecocks: { baru: 0, bekas_layak: 0, bekas_dihasilkan: 0 }
-  };
+  // Jadwal berikutnya langsung naik ke lapangan, masih menunggu ACC Host.
+  const autoPromoted = promoteNextScheduledMatch(cIdx);
+  if (!autoPromoted) {
+    round.courts[cIdx] = {
+      courtNumber: cIdx + 1,
+      courtName: court.courtName || `Lapangan ${cIdx + 1}`,
+      status: BadmintonService.COURT_STATUS.KOSONG,
+      category: 'TERBUKA',
+      categoryLabel: 'Belum Ada Pemain',
+      teamA: [],
+      teamB: [],
+      scoreA: null,
+      scoreB: null,
+      winner: null,
+      shuttlecocks: { baru: 0, bekas_layak: 0, bekas_dihasilkan: 0 }
+    };
+  }
   if (typeof syncRoundResting === 'function') syncRoundResting(round);
   BadmintonService.syncActivePlayerStatuses(bPlayers, round.courts);
 
   renderCourtsView();
   renderHistory();
   persistAndBroadcast();
-  showToast(`Lapangan ${cIdx + 1} bebas dan siap digunakan kembali!`);
+  showToast(autoPromoted
+    ? `Jadwal berikutnya otomatis masuk Lapangan ${cIdx + 1} dan menunggu ACC Host.`
+    : `Lapangan ${cIdx + 1} bebas dan siap digunakan kembali!`);
 }
 
 // ── INPUT SKOR LANGSUNG & KOK PER MATCH (FITUR 4 & 6) ──
@@ -9467,25 +9683,29 @@ function submitDirectScore() {
     return;
   }
 
-  // Arsipkan match yang selesai ke finishedCourts
+  // Arsipkan match yang selesai ke finishedCourts (skor tetap masuk History/ Skor / Selesai)
   if (!round.finishedCourts) round.finishedCourts = [];
   round.finishedCourts.push({ ...court });
 
-  // Kosongkan lapangan ini agar langsung bebas dipakai match berikutnya
-  round.courts[cIdx] = {
-    courtNumber: cIdx + 1,
-    courtName: court.courtName || `Lapangan ${cIdx + 1}`,
-    status: BadmintonService.COURT_STATUS.KOSONG,
-    category: 'TERBUKA',
-    categoryLabel: 'Belum Ada Pemain',
-    teamA: [],
-    teamB: [],
-    scoreA: null,
-    scoreB: null,
-    winner: null,
-    shuttlecocks: { baru: 0, bekas_layak: 0, bekas_dihasilkan: 0 }
-  };
+  // Jadwal berikutnya langsung naik ke lapangan, masih menunggu ACC Host.
+  const autoPromoted = promoteNextScheduledMatch(cIdx);
+  if (!autoPromoted) {
+    round.courts[cIdx] = {
+      courtNumber: cIdx + 1,
+      courtName: court.courtName || `Lapangan ${cIdx + 1}`,
+      status: BadmintonService.COURT_STATUS.KOSONG,
+      category: 'TERBUKA',
+      categoryLabel: 'Belum Ada Pemain',
+      teamA: [],
+      teamB: [],
+      scoreA: null,
+      scoreB: null,
+      winner: null,
+      shuttlecocks: { baru: 0, bekas_layak: 0, bekas_dihasilkan: 0 }
+    };
+  }
 
+  if (typeof syncRoundResting === 'function') syncRoundResting(round);
   closeDirectScoreModal();
   renderCourtsView();
   renderPlayersList();
@@ -9493,7 +9713,9 @@ function submitDirectScore() {
   renderHistory();
   renderFinalPodium();
   persistAndBroadcast();
-  showToast(`Skor disimpan. Klasemen terhitung otomatis dan ${court.courtName} siap digunakan.`, 'success');
+  showToast(autoPromoted
+    ? `Skor disimpan. Jadwal berikutnya otomatis masuk ${court.courtName} dan menunggu ACC Host.`
+    : `Skor disimpan. Klasemen terhitung otomatis dan ${court.courtName} siap digunakan.`, 'success');
 }
 
 // ── EDIT SKOR PERTANDINGAN SELESAI (FITUR 4) ──
@@ -12249,6 +12471,10 @@ function openSwapModal(rIdx, cIdx, teamKey, pIdx, pId) {
     showToast('Pertandingan sudah selesai, pemain tidak dapat diganti.', 'warning');
     return;
   }
+  if (currentCourt.status === 'sedang_main' || currentCourt.status === 'ongoing' || currentCourt.status === BadmintonService.COURT_STATUS.SEDANG_MAIN) {
+    showToast('Pertandingan sudah di-ACC dan sedang berlangsung. Pemain hanya bisa diubah sebelum ACC.', 'warning');
+    return;
+  }
 
   const teamProp = (teamKey === 'teamA' || teamKey === 'teamB') ? teamKey : (teamKey === 'A' ? 'teamA' : 'teamB');
   if (!Number.isInteger(pIdx) || pIdx < 0 || pIdx > 1) {
@@ -12433,6 +12659,7 @@ function openSwapFromResting(rIdx, restingPlayerId) {
   let candidates = [];
   round.courts.forEach((c, cIdx) => {
     if (!c || c.status === 'finished' || c.status === BadmintonService.COURT_STATUS.FINISHED) return;
+    if (c.status === 'sedang_main' || c.status === 'ongoing' || c.status === BadmintonService.COURT_STATUS.SEDANG_MAIN) return;
     ['teamA', 'teamB'].forEach(teamProp => {
       if (c[teamProp]) {
         c[teamProp].forEach((courtP, pIdx) => {
@@ -12549,6 +12776,10 @@ function executeSwapFromResting(candidateIdx) {
     showToast('Pertandingan lapangan tujuan sudah selesai.', 'warning');
     return;
   }
+  if (targetCourt.status === 'sedang_main' || targetCourt.status === 'ongoing' || targetCourt.status === BadmintonService.COURT_STATUS.SEDANG_MAIN) {
+    showToast('Pertandingan sudah di-ACC. Pemain hanya bisa diubah sebelum ACC.', 'warning');
+    return;
+  }
   const playerInCourt = targetCourt[target.teamKey] ? targetCourt[target.teamKey][target.pIdx] : null;
 
   // Simulasi komposisi: tolak bila melanggar aturan ganda campuran
@@ -12610,6 +12841,10 @@ function executeSwap(candidateIdx) {
   const currentCourt = round.courts[cIdx];
   if (currentCourt.status === 'finished' || currentCourt.status === BadmintonService.COURT_STATUS.FINISHED) {
     showToast('Pertandingan sudah selesai, pemain tidak dapat diganti.', 'warning');
+    return;
+  }
+  if (currentCourt.status === 'sedang_main' || currentCourt.status === 'ongoing' || currentCourt.status === BadmintonService.COURT_STATUS.SEDANG_MAIN) {
+    showToast('Pertandingan sudah di-ACC dan sedang berlangsung. Pemain hanya bisa diubah sebelum ACC.', 'warning');
     return;
   }
   const teamProp = (teamKey === 'teamA' || teamKey === 'teamB') ? teamKey : (teamKey === 'A' ? 'teamA' : 'teamB');
@@ -12706,6 +12941,10 @@ function handleAutoSwapCourtPlayer(rIdx, cIdx, teamKey, pIdx, pId) {
   const court = round.courts[cIdx];
   if (court.status === 'finished' || court.status === BadmintonService.COURT_STATUS.FINISHED) {
     showToast('Pertandingan sudah selesai, pemain tidak dapat diganti.', 'warning');
+    return;
+  }
+  if (court.status === 'sedang_main' || court.status === 'ongoing' || court.status === BadmintonService.COURT_STATUS.SEDANG_MAIN) {
+    showToast('Pertandingan sudah di-ACC. Pemain hanya bisa diubah sebelum ACC.', 'warning');
     return;
   }
 

@@ -29,7 +29,10 @@ It runs smoothly in any modern browser on all devices (including low-end phones 
 
 ### Badminton
 
+- **Instant bracket.** As soon as at least four active players are registered, the match bracket is generated automatically — no manual "generate schedule" step required.
 - **Fair rotation.** Players who sat out longest (tracked via `waitingSince`) are scheduled first, followed by those with the fewest games played. Each player is guaranteed a configurable minimum number of matches (default: 3).
+- **Roster-safe results.** Adding or removing a player only reshuffles the *upcoming* rounds. Finished matches, scores, history and the podium stay intact.
+- **Seamless next match.** When a match finishes, the next scheduled pairing is promoted straight onto the court with status `menunggu_acc`. The host can still swap/edit the players until the **ACC** button is pressed; once the match is live, the lineup locks.
 - **Skill levels.** Players are tagged as Pemula, Amatir, Intermediate or Advance, and teams are balanced accordingly.
 - **Gender-aware pairing.** Women are grouped into women-only matches when >= 4 female players are waiting in queue. In mixed queues, awkward uneven pairings (3 men + 1 woman) are prevented whenever an alternative player is available in queue. Advance-level women can also be placed in open matches.
 - **Flexible courts.** Add courts on the fly and change the number of planned rounds in settings.
